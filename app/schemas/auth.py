@@ -76,6 +76,15 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str = Field(..., min_length=20)
 
 
+class MobileLoginInitiateRequest(BaseModel):
+    phone: str = Field(..., min_length=6, max_length=30)
+
+
+class MobileLoginVerifyRequest(BaseModel):
+    phone: str = Field(..., min_length=6, max_length=30)
+    otp: str = Field(..., min_length=4, max_length=10)
+
+
 class ForgotPasswordRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=254)
 

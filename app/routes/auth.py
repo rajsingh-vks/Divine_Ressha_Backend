@@ -12,6 +12,8 @@ from app.schemas.auth import (
     ForgotPasswordRequest,
     LoginRequest,
     LogoutResponse,
+    MobileLoginInitiateRequest,
+    MobileLoginVerifyRequest,
     ProfileUpdateRequest,
     RegisterRequest,
     SignupCompleteRequest,
@@ -95,6 +97,26 @@ def _build_one_time_token() -> tuple[str, dict]:
 
 def _generate_verification_code() -> str:
     return f"{secrets.randbelow(900000) + 100000}"
+
+
+def _normalize_phone(phone: str | None) -> str:
+    if not phone:
+        return ""
+
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if not digits:
+        return ""
+
+    if len(digits) == 10:
+        return f"+91{digits}"
+
+    if digits.startswith("0") and len(digits) == 11:
+        return f"+91{digits[1:]}"
+
+    if len(digits) == 12 and digits.startswith("91"):
+        return f"+{digits}"
+
+    return f"+{digits}"
 
 
 async def _issue_password_reset_token(db, user_id) -> str:
@@ -249,12 +271,14 @@ async def register_user(payload: RegisterRequest, request: Request):
 
     now = datetime.now(UTC)
     password_salt, password_hash = hash_password(payload.password)
+    normalized_phone = _normalize_phone(payload.phone)
     user_document = {
         "email": email,
         "password_salt": password_salt,
         "password_hash": password_hash,
         "full_name": payload.full_name.strip() if payload.full_name else None,
-        "phone": payload.phone.strip() if payload.phone else None,
+        "phone": normalized_phone or (payload.phone.strip() if payload.phone else None),
+        "phone_normalized": normalized_phone or None,
         "avatar_url": None,
         "bio": None,
         "store_name": payload.store_name.strip() if payload.store_name else None,
@@ -290,6 +314,98 @@ async def register_user(payload: RegisterRequest, request: Request):
 async def signup_user(payload: RegisterRequest, request: Request):
     """Frontend compatibility alias for /auth/register."""
     return await register_user(payload, request)
+
+
+@router.post("/mobile-login/initiate")
+async def initiate_mobile_login(payload: MobileLoginInitiateRequest, request: Request):
+    db = request.app.state.mongo_db
+    phone = payload.phone.strip()
+    normalized_phone = _normalize_phone(phone)
+
+    otp = _generate_verification_code()
+    now = datetime.now(UTC)
+    await db.mobile_login_tokens.update_one(
+        {"phone": normalized_phone, "type": "mobile_login"},
+        {
+            "$set": {
+                "phone": normalized_phone,
+                "user_id": None,
+                "otp_hash": hash_token(otp),
+                "expires_at": now + ONE_TIME_TOKEN_TTL,
+                "updated_at": now,
+            },
+            "$setOnInsert": {"created_at": now},
+        },
+        upsert=True,
+    )
+
+    sms_sent, sms_error = await send_sms_verification_code_detailed(settings, normalized_phone, otp)
+    if not settings.otp_expose_codes and not sms_sent:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=sms_error or "Mobile OTP could not be delivered.",
+        )
+
+    response = {"message": "Verification code sent to your mobile number.", "phone": normalized_phone}
+    if settings.otp_expose_codes:
+        response["verification_code"] = otp
+    return response
+
+
+@router.post("/mobile-login/verify", response_model=AuthResponse)
+async def verify_mobile_login(payload: MobileLoginVerifyRequest, request: Request):
+    db = request.app.state.mongo_db
+    phone = _normalize_phone(payload.phone)
+    pending = await db.mobile_login_tokens.find_one({"phone": phone, "type": "mobile_login"})
+
+    if not pending:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Mobile verification code not found.")
+
+    if _utc(pending["expires_at"]) < datetime.now(UTC):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Mobile verification code expired.")
+
+    if hash_token(payload.otp.strip()) != pending.get("otp_hash"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid mobile verification code.")
+
+    user = await db.users.find_one({"$or": [{"phone": phone}, {"phone": payload.phone.strip()}, {"phone_normalized": phone}]})
+    if not user:
+        now = datetime.now(UTC)
+        email = f"user_{phone[-10:]}@divineressha.local"
+        user_document = {
+            "email": email,
+            "password_salt": None,
+            "password_hash": None,
+            "full_name": None,
+            "phone": phone,
+            "phone_normalized": phone,
+            "avatar_url": None,
+            "bio": None,
+            "store_name": None,
+            "role": "customer",
+            "status": "active",
+            "email_verified": False,
+            "mobile_verified": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+        result = await db.users.insert_one(user_document)
+        user = await db.users.find_one({"_id": result.inserted_id})
+
+    if user.get("status") == "suspended":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is suspended.")
+
+    if user.get("role") == "vendor" and user.get("status") == "pending":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vendor account is pending approval.")
+
+    access_token, refresh_token, session_document = _build_session(user["_id"], user["role"])
+    await db.sessions.insert_one(session_document)
+    await db.mobile_login_tokens.delete_one({"_id": pending["_id"]})
+
+    return AuthResponse(
+        message="Login successful via mobile OTP.",
+        user=serialize_user(user),
+        tokens=AuthTokens(access_token=access_token, refresh_token=refresh_token, expires_in=86400),
+    )
 
 
 @router.post("/login", response_model=AuthResponse)

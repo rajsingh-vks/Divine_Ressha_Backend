@@ -2,6 +2,8 @@
 
 import pytest
 import app.routes.auth as auth_route
+import app.services.notifications as notifications
+from app.config import Settings
 
 
 # ─── register ─────────────────────────────────────────────────────────────────
@@ -134,6 +136,176 @@ async def test_signup_complete_invalid_mobile_code(client):
         },
     )
     assert complete.status_code == 400
+
+
+# ─── mobile OTP login ────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_mobile_login_otp_flow(client):
+    auth_route.settings.otp_expose_codes = True
+
+    reg = await client.post("/auth/register", json={
+        "email": "mobilelogin@test.com",
+        "password": "Mobile@12345",
+        "full_name": "Mobile User",
+        "phone": "+91-9000099999",
+        "role": "customer",
+    })
+    assert reg.status_code == 201
+
+    initiate = await client.post("/auth/mobile-login/initiate", json={"phone": "+91-9000099999"})
+    assert initiate.status_code == 200
+    body = initiate.json()
+    assert body["verification_code"]
+
+    verify = await client.post(
+        "/auth/mobile-login/verify",
+        json={"phone": "+91-9000099999", "otp": body["verification_code"]},
+    )
+    assert verify.status_code == 200
+    data = verify.json()
+    assert data["tokens"]["access_token"]
+    assert data["user"]["email"] == "mobilelogin@test.com"
+
+
+def test_phone_normalization_for_indian_numbers():
+    assert auth_route._normalize_phone("9015066947") == "+919015066947"
+    assert auth_route._normalize_phone("+91-9015066947") == "+919015066947"
+
+
+@pytest.mark.asyncio
+async def test_msg91_sms_backend_sends_expected_request(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def __init__(self, status_code=200, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {"type": "success", "message": "OTP sent"}
+            self.text = str(payload or {"type": "success", "message": "OTP sent"})
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, **kwargs):
+            captured["url"] = url
+            captured["params"] = kwargs.get("params")
+            return FakeResponse(200, {"type": "success", "message": "OTP sent"})
+
+    monkeypatch.setattr(notifications.httpx, "AsyncClient", lambda *args, **kwargs: FakeClient(*args, **kwargs))
+
+    settings = Settings()
+    settings.sms_delivery_backend = "msg91"
+    settings.msg91_auth_key = "demo_auth_key"
+    settings.msg91_template_id = "6a8abc-c0c89394a65a014c85"
+    settings.msg91_sender_id = "DIVINE"
+    settings.msg91_otp_token = "DivineResshaOTP"
+
+    ok, err = await notifications.send_sms_verification_code_detailed(settings, "9015066947", "123456")
+    assert ok is True
+    assert err is None
+    assert captured["url"] == "https://control.msg91.com/api/v5/otp"
+    assert captured["params"]["authkey"] == "demo_auth_key"
+    assert captured["params"]["mobile"] == "+919015066947"
+    assert captured["params"]["template_id"] == "6a8abc-c0c89394a65a014c85"
+
+
+@pytest.mark.asyncio
+async def test_msg91_sms_backend_handles_auth_failure(monkeypatch):
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = 401
+            self.text = '{"type":"error","message":"Invalid authkey"}'
+
+        def json(self):
+            return {"type": "error", "message": "Invalid authkey"}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(notifications.httpx, "AsyncClient", lambda *args, **kwargs: FakeClient())
+
+    settings = Settings()
+    settings.sms_delivery_backend = "msg91"
+    settings.msg91_auth_key = "bad_key"
+    settings.msg91_template_id = "6a8abc-c0c89394a65a014c85"
+
+    ok, err = await notifications.send_sms_verification_code_detailed(settings, "+919015066947", "123456")
+    assert ok is False
+    assert "Invalid authkey" in str(err)
+
+
+@pytest.mark.asyncio
+async def test_msg91_sms_backend_handles_template_failure(monkeypatch):
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = 400
+            self.text = '{"type":"error","message":"Template not found"}'
+
+        def json(self):
+            return {"type": "error", "message": "Template not found"}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(notifications.httpx, "AsyncClient", lambda *args, **kwargs: FakeClient())
+
+    settings = Settings()
+    settings.sms_delivery_backend = "msg91"
+    settings.msg91_auth_key = "demo_auth_key"
+    settings.msg91_template_id = "bad_template"
+
+    ok, err = await notifications.send_sms_verification_code_detailed(settings, "+919015066947", "123456")
+    assert ok is False
+    assert "Template not found" in str(err)
+
+
+@pytest.mark.asyncio
+async def test_msg91_sms_backend_handles_timeout(monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise notifications.httpx.TimeoutException("timeout")
+
+    monkeypatch.setattr(notifications.httpx, "AsyncClient", lambda *args, **kwargs: FakeClient())
+
+    settings = Settings()
+    settings.sms_delivery_backend = "msg91"
+    settings.msg91_auth_key = "demo_auth_key"
+    settings.msg91_template_id = "6a8abc-c0c89394a65a014c85"
+
+    ok, err = await notifications.send_sms_verification_code_detailed(settings, "+919015066947", "123456")
+    assert ok is False
+    assert "timed out" in str(err).lower()
 
 
 # ─── login ────────────────────────────────────────────────────────────────────

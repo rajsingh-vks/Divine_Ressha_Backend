@@ -82,6 +82,10 @@ class Settings:
         self.sms_delivery_backend = getenv("SMS_DELIVERY_BACKEND", "console").strip().lower() or "console"
         self.sms_webhook_url = getenv("SMS_WEBHOOK_URL", "").strip() or None
         self.sms_webhook_auth_token = getenv("SMS_WEBHOOK_AUTH_TOKEN", "").strip() or None
+        self.msg91_auth_key = getenv("MSG91_AUTH_KEY", "").strip() or None
+        self.msg91_template_id = getenv("MSG91_TEMPLATE_ID", "").strip() or None
+        self.msg91_sender_id = getenv("MSG91_SENDER_ID", "").strip() or None
+        self.msg91_otp_token = getenv("MSG91_OTP_TOKEN", "").strip() or None
 
 
 @lru_cache

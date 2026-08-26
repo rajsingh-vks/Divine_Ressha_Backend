@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import smtplib
 from email.message import EmailMessage
 from html import escape
@@ -362,43 +361,8 @@ async def send_sms_verification_code(settings: Settings, phone: str, code: str) 
     return success
 
 
-def _normalize_msg91_mobile(phone: str) -> str:
-    digits = re.sub(r"\D+", "", phone or "")
-    if not digits:
-        return ""
-    if digits.startswith("00"):
-        digits = digits[2:]
-    if digits.startswith("+"):
-        digits = digits[1:]
-    if len(digits) == 10:
-        return f"+91{digits}"
-    if len(digits) == 11 and digits.startswith("0"):
-        return f"+91{digits[1:]}"
-    if len(digits) == 12 and digits.startswith("91"):
-        return f"+{digits}"
-    if len(digits) > 10 and not digits.startswith("91"):
-        return f"+{digits}"
-    return f"+{digits}"
-
-
-def _mask_phone_for_logs(phone: str | None) -> str:
-    if not phone:
-        return "unknown"
-    digits = re.sub(r"\D+", "", phone)
-    if len(digits) <= 4:
-        return f"{'*' * len(digits)}"
-    if len(digits) <= 8:
-        return f"{digits[:2]}{'*' * (len(digits) - 4)}{digits[-2:]}"
-    return f"{digits[:2]}{'*' * (len(digits) - 6)}{digits[-4:]}"
-
-
 async def send_sms_verification_code_detailed(settings: Settings, phone: str, code: str) -> tuple[bool, str | None]:
     backend = settings.sms_delivery_backend
-    logger.warning(
-        "SMS DEBUG: selected backend=%s phone=%s",
-        backend,
-        _mask_phone_for_logs(phone),
-    )
 
     if backend == "disabled":
         return False, "SMS delivery backend is disabled"
@@ -429,69 +393,5 @@ async def send_sms_verification_code_detailed(settings: Settings, phone: str, co
         except Exception as exc:
             logger.warning("SMS webhook OTP send failed: %s", exc)
             return False, f"SMS webhook send failed: {exc}"
-
-    if backend == "msg91":
-        logger.warning("MSG91 DEBUG: entering MSG91 V5 delivery")
-        missing = [name for name, value in (("MSG91_AUTH_KEY", settings.msg91_auth_key), ("MSG91_TEMPLATE_ID", settings.msg91_template_id)) if not value]
-        if missing:
-            logger.warning("MSG91 backend selected but required config is missing: %s", ", ".join(missing))
-            return False, f"MSG91 backend is missing {', '.join(missing)}"
-
-        mobile = _normalize_msg91_mobile(phone)
-        if not mobile:
-            return False, "MSG91 delivery requires a valid phone number"
-
-        masked_mobile = _mask_phone_for_logs(mobile)
-        logger.warning(
-            "MSG91 DEBUG: sending request to V5 endpoint mobile=%s template_id=%s",
-            masked_mobile,
-            settings.msg91_template_id,
-        )
-        logger.info("MSG91 OTP request: mobile=%s template_id=%s", masked_mobile, settings.msg91_template_id)
-        params = {
-            "authkey": settings.msg91_auth_key,
-            "mobile": mobile,
-            "template_id": settings.msg91_template_id,
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=20) as client:
-                response = await client.post(
-                    "https://control.msg91.com/api/v5/otp",
-                    params=params,
-                    headers={"Accept": "application/json"},
-                )
-                logger.warning(
-                    "MSG91 DEBUG: response status=%s body=%s",
-                    response.status_code,
-                    response.text[:500],
-                )
-
-            response_body = response.text[:500]
-            logger.info("MSG91 OTP response: status=%s body=%s", response.status_code, response_body)
-
-            if response.status_code < 300:
-                try:
-                    body = response.json()
-                except Exception:
-                    body = {}
-                response_type = str(body.get("type") or body.get("status") or "").lower()
-                response_message = str(body.get("message") or body.get("msg") or "").strip()
-                if response_type in {"error", "failure", "failed"}:
-                    return False, response_message or "MSG91 reported an error"
-                return True, None
-
-            try:
-                error_body = response.json()
-            except Exception:
-                error_body = {}
-            error_message = str(error_body.get("message") or error_body.get("msg") or error_body.get("error") or response_body or "").strip()
-            return False, error_message or f"MSG91 returned {response.status_code}"
-        except httpx.TimeoutException:
-            logger.warning("MSG91 OTP send timed out")
-            return False, "MSG91 send timed out"
-        except Exception as exc:
-            logger.warning("MSG91 OTP send failed: %s", exc)
-            return False, f"MSG91 send failed: {exc}"
 
     return False, f"Unsupported SMS backend: {backend}"

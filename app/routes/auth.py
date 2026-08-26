@@ -143,8 +143,8 @@ async def initiate_signup(payload: SignupInitiateRequest, request: Request):
 
     now = datetime.now(UTC)
     email_code = _generate_verification_code()
-    mobile_code = _generate_verification_code()
     password_salt, password_hash = hash_password(payload.password)
+    phone_value = payload.phone.strip() if payload.phone else None
 
     await db.signup_verifications.update_one(
         {"email": email},
@@ -154,11 +154,11 @@ async def initiate_signup(payload: SignupInitiateRequest, request: Request):
                 "password_salt": password_salt,
                 "password_hash": password_hash,
                 "full_name": payload.full_name.strip() if payload.full_name else None,
-                "phone": payload.phone.strip(),
+                "phone": phone_value,
                 "role": payload.role,
                 "store_name": payload.store_name.strip() if payload.store_name else None,
                 "email_code_hash": hash_token(email_code),
-                "mobile_code_hash": hash_token(mobile_code),
+                "mobile_code_hash": None,
                 "expires_at": now + ONE_TIME_TOKEN_TTL,
                 "updated_at": now,
             },
@@ -170,30 +170,19 @@ async def initiate_signup(payload: SignupInitiateRequest, request: Request):
     )
 
     email_sent, email_error = send_email_verification_code_detailed(settings, email, email_code)
-    sms_sent, sms_error = await send_sms_verification_code_detailed(settings, payload.phone.strip(), mobile_code)
-
-    if not settings.otp_expose_codes and (not email_sent or not sms_sent):
-        delivery_errors: list[str] = []
-        if not email_sent and email_error:
-            delivery_errors.append(email_error)
-        if not sms_sent and sms_error:
-            delivery_errors.append(sms_error)
-
+    if not settings.otp_expose_codes and not email_sent:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "OTP delivery failed. "
-                + ("; ".join(delivery_errors) if delivery_errors else "Check provider configuration.")
-            ),
+            detail=email_error or "Email OTP delivery failed. Check provider configuration.",
         )
 
     return SignupInitiateResponse(
-        message="Verification codes generated for email and mobile.",
+        message="Email verification code generated.",
         email=email,
-        phone=payload.phone.strip(),
+        phone=phone_value,
         expires_in_seconds=int(ONE_TIME_TOKEN_TTL.total_seconds()),
         email_verification_code=email_code if settings.otp_expose_codes else None,
-        mobile_verification_code=mobile_code if settings.otp_expose_codes else None,
+        mobile_verification_code=None,
     )
 
 
@@ -212,7 +201,7 @@ async def complete_signup(payload: SignupCompleteRequest, request: Request):
     if hash_token(payload.email_code.strip()) != pending.get("email_code_hash"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid email verification code.")
 
-    if hash_token(payload.mobile_code.strip()) != pending.get("mobile_code_hash"):
+    if payload.mobile_code is not None and payload.mobile_code.strip() and hash_token(payload.mobile_code.strip()) != pending.get("mobile_code_hash"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid mobile verification code.")
 
     existing = await db.users.find_one({"email": email})
@@ -254,7 +243,7 @@ async def complete_signup(payload: SignupCompleteRequest, request: Request):
     await db.sessions.insert_one(session_document)
 
     return AuthResponse(
-        message="Registration successful after email and mobile verification.",
+        message="Registration successful after email verification.",
         user=profile,
         tokens=AuthTokens(access_token=access_token, refresh_token=refresh_token, expires_in=86400),
     )

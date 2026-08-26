@@ -80,7 +80,7 @@ async def test_signup_alias_customer_success(client):
 
 
 @pytest.mark.asyncio
-async def test_signup_with_email_and_mobile_verification_success(client):
+async def test_signup_with_email_verification_success(client):
     auth_route.settings.otp_expose_codes = True
     initiate = await client.post(
         "/auth/signup/initiate",
@@ -95,14 +95,13 @@ async def test_signup_with_email_and_mobile_verification_success(client):
     assert initiate.status_code == 200
     body = initiate.json()
     assert body["email_verification_code"]
-    assert body["mobile_verification_code"]
+    assert body["mobile_verification_code"] is None
 
     complete = await client.post(
         "/auth/signup/complete",
         json={
             "email": "otp_customer@test.com",
             "email_code": body["email_verification_code"],
-            "mobile_code": body["mobile_verification_code"],
         },
     )
     assert complete.status_code == 201
@@ -113,14 +112,14 @@ async def test_signup_with_email_and_mobile_verification_success(client):
 
 
 @pytest.mark.asyncio
-async def test_signup_complete_invalid_mobile_code(client):
+async def test_signup_complete_allows_missing_mobile_code(client):
     auth_route.settings.otp_expose_codes = True
     initiate = await client.post(
         "/auth/signup/initiate",
         json={
-            "email": "otp_invalid_mobile@test.com",
+            "email": "otp_missing_mobile@test.com",
             "password": "Password@123",
-            "phone": "+91-9000012222",
+            "phone": "",
             "role": "customer",
         },
     )
@@ -130,12 +129,12 @@ async def test_signup_complete_invalid_mobile_code(client):
     complete = await client.post(
         "/auth/signup/complete",
         json={
-            "email": "otp_invalid_mobile@test.com",
+            "email": "otp_missing_mobile@test.com",
             "email_code": body["email_verification_code"],
-            "mobile_code": "000000",
+            "mobile_code": "",
         },
     )
-    assert complete.status_code == 400
+    assert complete.status_code == 201
 
 
 # ─── mobile OTP login ────────────────────────────────────────────────────────
